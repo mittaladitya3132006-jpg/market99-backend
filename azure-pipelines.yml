@@ -1,0 +1,116 @@
+trigger: none
+pr: none
+
+stages:
+- stage: PrepareSource
+  displayName: Validate and package backend source
+  condition: eq(variables['Build.Reason'], 'Manual')
+  jobs:
+  - job: PackageSource
+    pool:
+      vmImage: ubuntu-24.04
+    steps:
+    - checkout: self
+      clean: true
+    - bash: |
+        set -euo pipefail
+        case "$BUILD_SOURCEBRANCH" in
+          refs/heads/central-server-sync|refs/heads/main) ;;
+          *) echo 'Only central-server-sync (test) and main (production) may deploy.' >&2; exit 1 ;;
+        esac
+        bash -n scripts/deploy-test.sh
+        bash -n scripts/test-deploy-test.sh
+        bash scripts/test-deploy-test.sh
+      displayName: Validate branch and test Ubuntu deployment
+    - bash: |
+        set -euo pipefail
+        artifact="$BUILD_ARTIFACTSTAGINGDIRECTORY/backend-source"
+        mkdir -p "$artifact"
+        git archive --format=tar HEAD | tar -xf - -C "$artifact" \
+          --exclude='.env*' --exclude='auth.json' --exclude='*.sqlite*' \
+          --exclude='.git*' --exclude='vendor' --exclude='node_modules' \
+          --exclude='storage' --exclude='bootstrap/cache' \
+          --exclude='public/build' --exclude='public/storage' --exclude='public/hot' \
+          --exclude='scripts' --exclude='azure-pipelines.yml'
+        test -s "$artifact/artisan"
+        test -s "$artifact/composer.json"
+        test -s "$artifact/public/index.php"
+        forbidden=$(find "$artifact" \( -name '.env*' -o -name auth.json -o -name '*.sqlite*' \) -print -quit)
+        test -z "$forbidden"
+        test -z "$(find "$artifact" ! -type f ! -type d -print -quit)"
+      displayName: Package tracked source without secrets or server-owned runtime files
+    - publish: $(Build.ArtifactStagingDirectory)/backend-source
+      artifact: backend-source
+    - publish: $(Build.SourcesDirectory)/scripts
+      artifact: backend-deploy-tools
+  - job: ValidateWindowsDeployment
+    pool:
+      vmImage: windows-2022
+    steps:
+    - checkout: self
+      clean: true
+    - powershell: '& ./scripts/test-deploy-prod.ps1'
+      displayName: Test Windows deployment in isolated temporary directories
+
+- stage: DeployTest
+  displayName: Deploy source to Ubuntu test
+  dependsOn: PrepareSource
+  condition: and(succeeded(), eq(variables['Build.Reason'], 'Manual'), eq(variables['Build.SourceBranch'], 'refs/heads/central-server-sync'))
+  lockBehavior: sequential
+  jobs:
+  - deployment: DeployBackendTest
+    timeoutInMinutes: 60
+    environment:
+      name: test_frontend_hybrid_pos
+      resourceType: virtualMachine
+      resourceName: Test-WebServer
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - checkout: none
+          - download: none
+          - download: current
+            artifact: backend-source
+          - download: current
+            artifact: backend-deploy-tools
+          - bash: |
+              set -euo pipefail
+              bash "$(Pipeline.Workspace)/backend-deploy-tools/deploy-test.sh" \
+                "$(Pipeline.Workspace)/backend-source" \
+                /home/Azureuser/central_server \
+                /home/Azureuser/central_server-backups
+            displayName: Back up existing test site and deploy source only
+            env:
+              BUILD_SOURCEBRANCH: $(Build.SourceBranch)
+
+- stage: DeployProduction
+  displayName: Deploy source to Windows production
+  dependsOn: PrepareSource
+  condition: and(succeeded(), eq(variables['Build.Reason'], 'Manual'), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+  lockBehavior: sequential
+  jobs:
+  - deployment: DeployBackendProduction
+    timeoutInMinutes: 60
+    environment:
+      name: Prod_central_windows
+      resourceType: virtualMachine
+      resourceName: WIN-MB8CRN25A7I
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - checkout: none
+          - download: none
+          - download: current
+            artifact: backend-source
+          - download: current
+            artifact: backend-deploy-tools
+          - powershell: |
+              & "$(Pipeline.Workspace)/backend-deploy-tools/deploy-prod.ps1" `
+                -SourcePath "$(Pipeline.Workspace)/backend-source" `
+                -TargetPath 'D:\pos-central' `
+                -BackupRoot 'D:\pos-central-backups'
+            displayName: Back up existing production site and deploy source only
+            env:
+              BUILD_SOURCEBRANCH: $(Build.SourceBranch)

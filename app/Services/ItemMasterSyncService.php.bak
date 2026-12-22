@@ -1,0 +1,373 @@
+<?php
+
+namespace App\Services;
+
+use Carbon\Carbon;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
+use Throwable;
+
+class ItemMasterSyncService
+{
+    public function __construct(
+        protected ApiConfigService $apiConfigService
+    ) {}
+
+    /**
+     * MSSQL-safe current datetime string.
+     */
+    private function nowStr(): string
+    {
+        return Carbon::now()->format('Y-m-d H:i:s');
+    }
+
+    public function sync(?string $itemCode = null): array
+    {
+        set_time_limit(0);
+        ini_set('max_execution_time', '0');
+        $apiCode = 'ITEM_MASTER_SYNC';
+        $logId   = null;
+
+        try {
+
+            /*
+            ===================================
+            CREATE SYNC LOG ENTRY (START)
+            ===================================
+            */
+
+            $logId = DB::table('sync_logs')->insertGetId([
+                'sync_type'  => $apiCode,
+                'started_at' => $this->nowStr(),
+                'created_at' => $this->nowStr(),
+            ]);
+
+            $totalSaved = 0;
+            $batchLimit = 2000;
+            $lastId     = 0;
+            $hasMore    = true;
+            $apiCalls   = 0;
+
+            /*
+            ===================================
+            FULL SNAPSHOT DELETE
+            ===================================
+            NOTE for MSSQL: If m99itemmaster has no FK references pointing to it,
+            you can use ->truncate() instead for much better performance.
+            Keeping ->delete() here for safety (FK-agnostic).
+            */
+
+            DB::table('m99itemmaster')->delete();
+
+            /*
+            ===================================
+            SINGLE ITEM MODE
+            ===================================
+            */
+
+            if (!empty($itemCode)) {
+
+                $runtimeBody = [
+                    'item_code' => (string) $itemCode,
+                ];
+
+                $apiResult = $this->apiConfigService->call($apiCode, $runtimeBody);
+
+                $rows = $this->extractRowsFromApiResult($apiResult);
+
+                if (!empty($rows)) {
+                    $this->insertBatch($rows);
+                    $totalSaved += count($rows);
+                }
+
+                /*
+                ===================================
+                UPDATE SYNC LOG (SUCCESS)
+                ===================================
+                */
+
+                DB::table('sync_logs')
+                    ->where('id', $logId)
+                    ->update([
+                        'total_rows'  => $totalSaved,
+                        'success'     => 1,
+                        'message'     => 'Item master synced successfully',
+                        'finished_at' => $this->nowStr(),
+                        'updated_at'  => $this->nowStr(),
+                    ]);
+
+                Log::info('Item master sync completed successfully', [
+                    'mode'        => 'item_code',
+                    'item_code'   => $itemCode,
+                    'total_saved' => $totalSaved,
+                    'api_calls'   => 1,
+                ]);
+
+                return [
+                    'success'     => true,
+                    'message'     => 'Item master synced successfully.',
+                    'mode'        => 'item_code',
+                    'total_saved' => $totalSaved,
+                    'api_calls'   => 1,
+                    'status_code' => 200,
+                ];
+            }
+
+            /*
+            ===================================
+            FULL BATCH SYNC
+            ===================================
+            */
+
+            while ($hasMore) {
+
+                $runtimeBody = [
+                    'last_id' => $lastId,
+                    'limit'   => $batchLimit,
+                ];
+
+                $apiResult = $this->apiConfigService->call($apiCode, $runtimeBody);
+
+                $json = $this->extractRowsFromApiResult($apiResult, true);
+
+                $rows       = $json['data'] ?? [];
+                $hasMore    = (bool) ($json['has_more'] ?? false);
+                $nextLastId = $json['next_last_id'] ?? null;
+
+                if (!empty($rows)) {
+                    $this->insertBatch($rows);
+                    $totalSaved += count($rows);
+                }
+
+                $apiCalls++;
+
+                if (!$hasMore || empty($nextLastId)) {
+                    break;
+                }
+
+                $lastId = (int) $nextLastId;
+            }
+
+            /*
+            ===================================
+            UPDATE SYNC LOG (SUCCESS)
+            ===================================
+            */
+
+            DB::table('sync_logs')
+                ->where('id', $logId)
+                ->update([
+                    'total_rows'  => $totalSaved,
+                    'success'     => 1,
+                    'message'     => 'Item master synced successfully',
+                    'finished_at' => $this->nowStr(),
+                    'updated_at'  => $this->nowStr(),
+                ]);
+
+            Log::info('Item master sync completed successfully', [
+                'mode'        => 'batch',
+                'total_saved' => $totalSaved,
+                'api_calls'   => $apiCalls,
+            ]);
+
+            return [
+                'success'     => true,
+                'message'     => 'Item master synced successfully.',
+                'mode'        => 'batch',
+                'total_saved' => $totalSaved,
+                'api_calls'   => $apiCalls,
+                'status_code' => 200,
+            ];
+
+        } catch (Throwable $e) {
+
+            /*
+            ===================================
+            UPDATE SYNC LOG (FAILED)
+            ===================================
+            */
+
+            if ($logId) {
+                DB::table('sync_logs')
+                    ->where('id', $logId)
+                    ->update([
+                        'success'     => 0,
+                        'message'     => $e->getMessage(),
+                        'finished_at' => $this->nowStr(),
+                        'updated_at'  => $this->nowStr(),
+                    ]);
+            }
+
+            Log::error('Item master sync exception', [
+                'message' => $e->getMessage(),
+                'line'    => $e->getLine(),
+                'file'    => $e->getFile(),
+            ]);
+
+            return [
+                'success'     => false,
+                'message'     => $e->getMessage(),
+                'status_code' => 500,
+            ];
+        }
+    }
+
+    private function extractRowsFromApiResult(array $apiResult, bool $returnFullJson = false): array
+    {
+        if (!($apiResult['success'] ?? false)) {
+
+            Log::error('Item master sync failed: API call failed', [
+                'status_code' => $apiResult['status_code'] ?? null,
+                'message'     => $apiResult['message'] ?? null,
+            ]);
+
+            throw new \RuntimeException($apiResult['message'] ?? 'Remote API request failed.');
+        }
+
+        $json = $apiResult['response'] ?? null;
+
+        if (!is_array($json)) {
+            throw new \RuntimeException('Invalid response format received from remote API.');
+        }
+
+        if (!isset($json['success']) || $json['success'] !== true) {
+            throw new \RuntimeException($json['message'] ?? 'Remote API returned unsuccessful response.');
+        }
+
+        if (!isset($json['data']) || !is_array($json['data'])) {
+            throw new \RuntimeException('Remote API data is invalid.');
+        }
+
+        return $returnFullJson ? $json : $json['data'];
+    }
+
+private function insertBatch(array $rows): void
+{
+    $insertData = [];
+    $nowStr     = $this->nowStr();
+
+    foreach ($rows as $row) {
+        $insertData[] = [
+            'itemCodePrefix'      => $this->toString($row['itemCodePrefix'] ?? ''),
+            'itemCode'            => $this->toString($row['itemCode'] ?? ''),
+            'itemName'            => $this->toString($row['itemName'] ?? ''),
+            'oldBarCode'          => $this->toString($row['oldBarCode'] ?? ''),
+            'itemDesc'            => $this->toString($row['itemDesc'] ?? ''),
+            'signage_desc'        => $this->nullableString($row['signage_desc'] ?? null),
+            'printDesc'           => $this->toString($row['printDesc'] ?? ''),
+            'size'                => $this->toString($row['size'] ?? ''),
+            'packing'             => $this->toString($row['packing'] ?? ''),
+            'innerPacking'        => $this->toString($row['innerPacking'] ?? ''),
+            'cartonPacking'       => $this->toString($row['cartonPacking'] ?? ''),
+            'shadeName'           => $this->toString($row['shadeName'] ?? ''),
+            'shadeCode'           => $this->toString($row['shadeCode'] ?? ''),
+            'supplierName'        => $this->toString($row['supplierName'] ?? ''),
+            'supplierCode'        => $this->toString($row['supplierCode'] ?? ''),
+            'department'          => $this->toString($row['department'] ?? ''),
+            'category'            => $this->toString($row['category'] ?? ''),
+            'subCategory'         => $this->toString($row['subCategory'] ?? ''),
+            'material'            => $this->toString($row['material'] ?? ''),
+            'brand'               => $this->toString($row['brand'] ?? ''),
+            'subClass'            => $this->toString($row['subClass'] ?? ''),
+            'priceRange'          => $this->toString($row['priceRange'] ?? ''),
+            'gstCategory'         => $this->toString($row['gstCategory'] ?? ''),
+            'taxRate'             => $this->toInt($row['taxRate'] ?? 0),
+            'powerPrice'          => $this->toString($row['powerPrice'] ?? ''),
+            'activeInactive'      => $this->toString($row['activeInactive'] ?? ''),
+            'launchMonth'         => $this->toString($row['launchMonth'] ?? ''),
+            'basicRate'           => $this->toDecimal($row['basicRate'] ?? 0),
+            'purchaseRate'        => $this->toDecimal($row['purchaseRate'] ?? 0),
+            'saleRate'            => $this->toDecimal($row['saleRate'] ?? 0),
+            'mrp'                 => $this->toDecimal($row['mrp'] ?? 0),
+            'expImpSur'           => $this->toString($row['expImpSur'] ?? ''),
+            'itemType'            => $this->toString($row['itemType'] ?? ''),
+            'hsn_code'            => $this->nullableInt($row['hsn_code'] ?? null),
+            'CBM'                 => $this->nullableString($row['CBM'] ?? null),
+            'STORE_FORMAT'        => $this->nullableString($row['STORE_FORMAT'] ?? null),
+            'fileName'            => $this->nullableString($row['fileName'] ?? null),
+            'newfileName'         => $this->nullableString($row['newfileName'] ?? null),
+            'created_on'          => $this->normalizeDateTime($row['created_on'] ?? null) ?? $nowStr,
+            'status'              => $this->normalizeStatus($row['status'] ?? null),
+            'status_1'            => $this->nullableInt($row['status_1'] ?? 0),
+            'promo_type'          => $this->nullableString($row['promo_type'] ?? null),
+            'wms_dept'            => $this->nullableString($row['wms_dept'] ?? null),
+            'buy_permission'      => $this->toInt($row['buy_permission'] ?? 0),
+            'Location_Permission' => $this->toInt($row['Location_Permission'] ?? 0),
+            'updatedOn'           => $this->normalizeDateTime($row['updatedOn'] ?? null),
+            'updatedBy'           => $this->nullableInt($row['updatedBy'] ?? 0),
+            'Del_Time_By_Vendor'  => $this->toInt($row['Del_Time_By_Vendor'] ?? 15),
+            'Grn_Make_Time'       => $this->toInt($row['Grn_Make_Time'] ?? 3),
+            'wh_stock_days'       => $this->toInt($row['wh_stock_days'] ?? 0),
+        ];
+    }
+
+    // ✅ Dynamic chunk size — MSSQL 2100 param limit safe
+    $columnCount = count(reset($insertData) ?: [1]);
+    $chunkSize   = (int) floor(2000 / $columnCount); // 2000 = safe margin
+
+    foreach (array_chunk($insertData, $chunkSize) as $chunk) {
+        DB::table('m99itemmaster')->insert($chunk);
+    }
+
+    unset($insertData);
+}
+
+    private function normalizeDateTime($value): ?string
+    {
+        if (empty($value)) {
+            return null;
+        }
+
+        try {
+            return Carbon::parse($value)->format('Y-m-d H:i:s');
+        } catch (Throwable $e) {
+            return null;
+        }
+    }
+
+    private function toString($value): string
+    {
+        return trim((string) ($value ?? ''));
+    }
+
+    private function nullableString($value): ?string
+    {
+        if ($value === null) return null;
+        $v = trim((string) $value);
+        return $v === '' ? null : $v;
+    }
+
+    private function toInt($value, int $default = 0): int
+    {
+        if ($value === null || $value === '') return $default;
+        return is_numeric($value) ? (int) $value : $default;
+    }
+
+    private function nullableInt($value, ?int $default = null): ?int
+    {
+        if ($value === null || $value === '') return $default;
+        return is_numeric($value) ? (int) $value : $default;
+    }
+
+    private function toDecimal($value, float|int|null $default = null): ?float
+    {
+        if ($value === null || $value === '') {
+            return $default === null ? null : (float) $default;
+        }
+
+        $value = str_replace(',', '', (string) $value);
+
+        return is_numeric($value) ? (float) $value : ($default === null ? null : (float) $default);
+    }
+
+    private function normalizeStatus($value): string
+    {
+        $value = trim((string) ($value ?? ''));
+
+        if (strcasecmp($value, 'Inactive') === 0) {
+            return 'Inactive';
+        }
+
+        return 'Active';
+    }
+}
